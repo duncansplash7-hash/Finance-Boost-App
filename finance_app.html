@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Finance Boost Pro</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- PayPal SDK for a simple "Buy Now" button -->
+    <script src="https://www.paypal.com/sdk/js?client-id=AZc0qKQosqU65en6KVyqqDzLeJe4h-RXVK2j8Fcun6cLb2qdH5aX3HdKVMOe6ud2o80oYna4sekTbk3x&currency=USD"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, query, serverTimestamp, setLogLevel, doc, deleteDoc, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        setLogLevel('debug');
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth, userId, transactions = [], budgets = [];
+        let userTier = 'free'; // 'free', 'standard', or 'premium'
+
+        // Predefined colors for categories for the pie chart and other charts
+        const categoryColors = {
+            'uncategorized': '#cbd5e1',
+            'food': '#ef4444',
+            'transportation': '#22c55e',
+            'salary': '#3b82f6',
+            'entertainment': '#a855f7',
+            'utilities': '#f59e0b',
+            'other': '#6b7280'
+        };
+
+        /**
+         * Initializes Firebase and authenticates the user.
+         */
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase config is not available. Please provide it for persistent storage.");
+                document.getElementById('status-message').textContent = 'Error: Firebase config not found. Data will not be saved.';
+                return;
+            }
+
+            const app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                userId = auth.currentUser.uid;
+                console.log("Firebase initialized and user signed in:", userId);
+                document.getElementById('user-id-display').textContent = `User ID: ${userId}`;
+                document.getElementById('status-message').textContent = 'Ready!';
+                
+                loadUserTier();
+                loadTransactions();
+                loadBudgets();
+            } catch (error) {
+                console.error("Error during Firebase authentication:", error);
+                document.getElementById('status-message').textContent = `Error: Authentication failed. ${error.message}`;
+            }
+        }
+
+        /**
+         * Adds a new transaction to Firestore.
+         * @param {string} description - The transaction description.
+         * @param {number} amount - The transaction amount.
+         * @param {string} type - 'income' or 'expense'.
+         * @param {string} category - The transaction category.
+         */
+        async function addTransaction(description, amount, type, category) {
+            if (!db || !userId) {
+                console.error("Database not initialized or user not authenticated.");
+                return;
+            }
+
+            const transactionsCollection = collection(db, `artifacts/${appId}/users/${userId}/transactions`);
+            try {
+                await addDoc(transactionsCollection, {
+                    description,
+                    amount: type === 'expense' ? -Math.abs(amount) : Math.abs(amount),
+                    type,
+                    category,
+                    timestamp: serverTimestamp()
+                });
+                console.log("Transaction added successfully.");
+            } catch (e) {
+                console.error("Error adding transaction:", e);
+                document.getElementById('status-message').textContent = `Error: Failed to save transaction. ${e.message}`;
+            }
+        }
+
+        /**
+         * Deletes a transaction from Firestore.
+         * @param {string} transactionId - The ID of the transaction to delete.
+         */
+        async function deleteTransaction(transactionId) {
+            if (!db || !userId) {
+                console.error("Database not initialized or user not authenticated.");
+                return;
+            }
+
+            const docRef = doc(db, `artifacts/${appId}/users/${userId}/transactions`, transactionId);
+            try {
+                await deleteDoc(docRef);
+                console.log("Transaction deleted successfully.");
+            } catch (e) {
+                console.error("Error deleting transaction:", e);
+                document.getElementById('status-message').textContent = `Error: Failed to delete transaction. ${e.message}`;
+            }
+        }
+        
+        /**
+         * Sets a user's subscription tier in Firestore.
+         * @param {string} tier - The subscription tier ('standard' or 'premium').
+         */
+        async function setUserTier(tier) {
+            if (!db || !userId) {
+                console.error("Database not initialized or user not authenticated.");
+                return;
+            }
+            
+            const tierDocRef = doc(db, `artifacts/${appId}/users/${userId}/subscription_tier`, 'tier');
+            try {
+                await setDoc(tierDocRef, { tier, timestamp: serverTimestamp() });
+                console.log("User tier set successfully to:", tier);
+            } catch (e) {
+                console.error("Error setting user tier:", e);
+                document.getElementById('paypal-message').textContent = `Error: Failed to update tier. ${e.message}`;
+            }
+        }
+
+        /**
+         * Loads the user's subscription tier from Firestore.
+         */
+        function loadUserTier() {
+            if (!db || !userId) return;
+            const tierDocRef = doc(db, `artifacts/${appId}/users/${userId}/subscription_tier`, 'tier');
+            onSnapshot(tierDocRef, (doc) => {
+                userTier = doc.exists() ? doc.data().tier : 'free';
+                console.log("User tier loaded:", userTier);
+                document.getElementById('version-status').textContent = userTier === 'free' ? 'Free Plan' : `${userTier.charAt(0).toUpperCase() + userTier.slice(1)} Member`;
+                updateUI();
+            }, (error) => {
+                console.error("Error fetching user tier:", error);
+            });
+        }
+
+
+        /**
+         * Sets a budget for a specific category in Firestore.
+         * @param {string} category - The category to set a budget for.
+         * @param {number} amount - The budget amount.
+         */
+        async function setBudget(category, amount) {
+            if (!db || !userId) {
+                console.error("Database not initialized or user not authenticated.");
+                return;
+            }
+            if (category === 'all' || category === 'uncategorized' || amount <= 0) {
+                 document.getElementById('budget-message').textContent = 'Please select a valid category and enter a positive amount.';
+                 return;
+            }
+
+            const budgetDocRef = doc(db, `artifacts/${appId}/users/${userId}/budgets`, category);
+            try {
+                await setDoc(budgetDocRef, { amount });
+                console.log("Budget set successfully for category:", category);
+                document.getElementById('budget-message').textContent = `Budget of $${amount.toFixed(2)} set for ${category}.`;
+            } catch (e) {
+                console.error("Error setting budget:", e);
+                document.getElementById('budget-message').textContent = `Error: Failed to set budget. ${e.message}`;
+            }
+        }
+
+        /**
+         * Loads transactions from Firestore and updates the UI in real-time.
+         */
+        function loadTransactions() {
+            if (!db || !userId) return;
+
+            const transactionsCollection = collection(db, `artifacts/${appId}/users/${userId}/transactions`);
+            const q = query(transactionsCollection);
+
+            onSnapshot(q, (snapshot) => {
+                transactions = [];
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    transactions.push({
+                        id: doc.id,
+                        description: data.description,
+                        amount: data.amount,
+                        type: data.type,
+                        category: data.category,
+                        timestamp: data.timestamp ? data.timestamp.toDate() : new Date()
+                    });
+                });
+                
+                // Sort transactions by timestamp in descending order
+                transactions.sort((a, b) => b.timestamp - a.timestamp);
+
+                updateUI();
+            }, (error) => {
+                console.error("Error fetching transactions:", error);
+                document.getElementById('status-message').textContent = `Error: Could not fetch transactions. ${error.message}`;
+            });
+        }
+        
+        /**
+         * Loads budgets from Firestore and updates the UI.
+         */
+        function loadBudgets() {
+            if (!db || !userId) return;
+
+            const budgetsCollection = collection(db, `artifacts/${appId}/users/${userId}/budgets`);
+            const q = query(budgetsCollection);
+
+            onSnapshot(q, (snapshot) => {
+                budgets = {};
+                snapshot.forEach((doc) => {
+                    budgets[doc.id] = doc.data().amount;
+                });
+                console.log("Budgets loaded:", budgets);
+                updateUI();
+            }, (error) => {
+                console.error("Error fetching budgets:", error);
+                document.getElementById('budget-message').textContent = `Error: Could not fetch budgets. ${e.message}`;
+            });
+        }
+
+        /**
+         * Updates the UI with the latest transaction and budget data.
+         */
+        function updateUI() {
+            const filterType = document.getElementById('filter-type').value;
+            const filterCategory = document.getElementById('filter-category').value;
+            const filteredTransactions = transactions.filter(t => {
+                const matchesType = filterType === 'all' || t.type === filterType;
+                const matchesCategory = filterCategory === 'all' || t.category === filterCategory;
+                return matchesType && matchesCategory;
+            });
+            
+            renderTotalsAndCharts(transactions);
+            renderTransactionList(filteredTransactions);
+            
+            // Show/hide features based on the user's tier
+            const freeContainer = document.getElementById('monetization-section');
+            const standardContainer = document.getElementById('standard-features-container');
+            const premiumContainer = document.getElementById('premium-features-container');
+
+            freeContainer.classList.add('hidden');
+            standardContainer.classList.add('hidden');
+            premiumContainer.classList.add('hidden');
+            
+            if (userTier === 'free') {
+                freeContainer.classList.remove('hidden');
+            } else if (userTier === 'standard') {
+                standardContainer.classList.remove('hidden');
+                renderBudgetProgress(transactions, budgets);
+            } else if (userTier === 'premium') {
+                standardContainer.classList.remove('hidden'); // Premium includes Standard features
+                premiumContainer.classList.remove('hidden');
+                renderBudgetProgress(transactions, budgets);
+                renderMonthlySummary(transactions);
+                renderHistoricalTrends(transactions);
+            }
+        }
+        
+        /**
+         * Renders the total income, expenses, and the pie chart.
+         * @param {Array<Object>} allTransactions - All transactions, unfiltered.
+         */
+        function renderTotalsAndCharts(allTransactions) {
+            const balanceElement = document.getElementById('balance');
+            const incomeElement = document.getElementById('total-income');
+            const expensesElement = document.getElementById('total-expenses');
+            
+            let totalIncome = 0;
+            let totalExpenses = 0;
+            let balance = 0;
+            let expenseByCategory = {};
+
+            allTransactions.forEach(transaction => {
+                if (transaction.amount > 0) {
+                    totalIncome += transaction.amount;
+                } else {
+                    totalExpenses += transaction.amount;
+                    const category = transaction.category || 'uncategorized';
+                    expenseByCategory[category] = (expenseByCategory[category] || 0) + Math.abs(transaction.amount);
+                }
+                balance += transaction.amount;
+            });
+
+            balanceElement.textContent = `$${balance.toFixed(2)}`;
+            balanceElement.className = balance >= 0 ? 'text-green-600 font-bold text-5xl' : 'text-red-600 font-bold text-5xl';
+            incomeElement.textContent = `+$${totalIncome.toFixed(2)}`;
+            expensesElement.textContent = `-$${Math.abs(totalExpenses).toFixed(2)}`;
+
+            drawPieChart(expenseByCategory);
+        }
+
+        /**
+         * Renders the list of transactions.
+         * @param {Array<Object>} transactionsToRender - The transactions to display.
+         */
+        function renderTransactionList(transactionsToRender) {
+            const transactionList = document.getElementById('transaction-list');
+            transactionList.innerHTML = '';
+            
+            if (transactionsToRender.length === 0) {
+                 transactionList.innerHTML = `<li class="text-center text-gray-400 py-4">No transactions found for the selected filters.</li>`;
+                 return;
+            }
+
+            transactionsToRender.forEach(transaction => {
+                const amountClass = transaction.amount >= 0 ? 'text-green-500' : 'text-red-500';
+                const sign = transaction.amount >= 0 ? '+' : '';
+                const iconSVG = transaction.amount >= 0 ? `
+                    <svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6 text-green-500 mr-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 5v14m7-7h-7m-7 0h7"></path>
+                    </svg>` : `
+                    <svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6 text-red-500 mr-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M5 12h14"></path>
+                    </svg>`;
+
+                const listItem = document.createElement('li');
+                listItem.className = 'flex justify-between items-center bg-white p-4 rounded-xl shadow-sm hover:shadow-lg transition-all transform hover:-translate-y-1';
+                listItem.innerHTML = `
+                    <div class="flex items-center">
+                        ${iconSVG}
+                        <div class="flex flex-col">
+                            <span class="text-gray-900 font-semibold">${transaction.description}</span>
+                            <span class="text-xs text-gray-500 capitalize mt-1">${transaction.category} &bull; ${transaction.timestamp.toLocaleDateString()}</span>
+                        </div>
+                    </div>
+                    <div class="flex items-center">
+                        <span class="${amountClass} font-bold text-lg mr-4">${sign}$${Math.abs(transaction.amount).toFixed(2)}</span>
+                        <button class="delete-btn p-2 rounded-full hover:bg-red-100 transition-colors" data-id="${transaction.id}">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-gray-400 hover:text-red-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="3 6 5 6 21 6"></polyline>
+                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                                <line x1="10" y1="11" x2="10" y2="17"></line>
+                                <line x1="14" y1="11" x2="14" y2="17"></line>
+                            </svg>
+                        </button>
+                    </div>
+                `;
+                transactionList.appendChild(listItem);
+            });
+
+            document.querySelectorAll('.delete-btn').forEach(button => {
+                button.addEventListener('click', (e) => {
+                    const id = e.currentTarget.dataset.id;
+                    deleteTransaction(id);
+                });
+            });
+        }
+        
+        /**
+         * Renders budget progress bars for the current month.
+         * @param {Array<Object>} allTransactions - All transactions.
+         * @param {Object} budgets - The budgets object.
+         */
+        function renderBudgetProgress(allTransactions, budgets) {
+            const budgetList = document.getElementById('budget-list');
+            budgetList.innerHTML = '';
+            
+            const today = new Date();
+            const currentMonth = today.getMonth();
+            const currentYear = today.getFullYear();
+
+            // Calculate current month's spending by category
+            const monthlySpending = allTransactions
+                .filter(t => t.type === 'expense' && t.timestamp.getMonth() === currentMonth && t.timestamp.getFullYear() === currentYear)
+                .reduce((acc, t) => {
+                    const category = t.category || 'uncategorized';
+                    acc[category] = (acc[category] || 0) + Math.abs(t.amount);
+                    return acc;
+                }, {});
+
+            if (Object.keys(budgets).length === 0) {
+                 budgetList.innerHTML = `<li class="text-center text-gray-400 py-4">No budgets set. Set one below!</li>`;
+                 return;
+            }
+
+            for (const category in budgets) {
+                const budgetAmount = budgets[category];
+                const spentAmount = monthlySpending[category] || 0;
+                const percentage = Math.min((spentAmount / budgetAmount) * 100, 100);
+                const progressColor = percentage > 90 ? 'bg-red-500' : percentage > 70 ? 'bg-yellow-500' : 'bg-indigo-600';
+                
+                const listItem = document.createElement('li');
+                listItem.className = 'bg-white p-4 rounded-xl shadow-sm hover:shadow-lg transition-all';
+                listItem.innerHTML = `
+                    <div class="flex justify-between items-center mb-2">
+                        <span class="font-semibold capitalize text-gray-800">${category}</span>
+                        <span class="text-sm text-gray-500">$${spentAmount.toFixed(2)} / $${budgetAmount.toFixed(2)}</span>
+                    </div>
+                    <div class="w-full bg-gray-200 rounded-full h-2.5">
+                        <div class="h-2.5 rounded-full ${progressColor} transition-all duration-500 ease-out" style="width: ${percentage}%"></div>
+                    </div>
+                `;
+                budgetList.appendChild(listItem);
+            }
+        }
+        
+        /**
+         * Renders a summary of income and expenses by month.
+         * @param {Array<Object>} allTransactions - All transactions.
+         */
+        function renderMonthlySummary(allTransactions) {
+            const summaryList = document.getElementById('summary-list');
+            summaryList.innerHTML = '';
+
+            const monthlyData = allTransactions.reduce((acc, t) => {
+                const date = t.timestamp;
+                const monthYear = `${date.toLocaleString('default', { month: 'long' })} ${date.getFullYear()}`;
+                
+                if (!acc[monthYear]) {
+                    acc[monthYear] = { income: 0, expenses: 0 };
+                }
+
+                if (t.amount > 0) {
+                    acc[monthYear].income += t.amount;
+                } else {
+                    acc[monthYear].expenses += Math.abs(t.amount);
+                }
+                return acc;
+            }, {});
+
+            const sortedMonths = Object.keys(monthlyData).sort((a,b) => new Date(b) - new Date(a));
+
+            if (sortedMonths.length === 0) {
+                summaryList.innerHTML = `<li class="text-center text-gray-400 py-4">No monthly data available.</li>`;
+                return;
+            }
+
+            sortedMonths.forEach(monthYear => {
+                const data = monthlyData[monthYear];
+                const balance = data.income - data.expenses;
+                const balanceColor = balance >= 0 ? 'text-green-600' : 'text-red-600';
+                
+                const listItem = document.createElement('li');
+                listItem.className = 'bg-white p-4 rounded-xl shadow-sm mb-2 hover:shadow-lg transition-shadow';
+                listItem.innerHTML = `
+                    <div class="flex justify-between items-center">
+                        <span class="font-bold text-gray-800">${monthYear}</span>
+                        <span class="font-bold ${balanceColor}">$${balance.toFixed(2)}</span>
+                    </div>
+                    <div class="flex justify-between text-sm mt-2 text-gray-600">
+                        <span>Income: <span class="text-green-500 font-semibold">+$${data.income.toFixed(2)}</span></span>
+                        <span>Expenses: <span class="text-red-500 font-semibold">-$${data.expenses.toFixed(2)}</span></span>
+                    </div>
+                `;
+                summaryList.appendChild(listItem);
+            });
+        }
+        
+        /**
+         * Renders a bar chart showing historical spending trends.
+         * @param {Array<Object>} allTransactions - All transactions.
+         */
+        function renderHistoricalTrends(allTransactions) {
+            const canvas = document.getElementById('historical-trends-chart');
+            if (!canvas) return;
+
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            const spendingByMonth = allTransactions
+                .filter(t => t.type === 'expense')
+                .reduce((acc, t) => {
+                    const date = t.timestamp;
+                    const monthYear = `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}`;
+                    if (!acc[monthYear]) {
+                        acc[monthYear] = 0;
+                    }
+                    acc[monthYear] += Math.abs(t.amount);
+                    return acc;
+                }, {});
+
+            const months = Object.keys(spendingByMonth).sort();
+            const data = months.map(month => spendingByMonth[month]);
+            const maxVal = Math.max(...data) || 1;
+
+            if (data.length === 0) {
+                ctx.textAlign = 'center';
+                ctx.font = '16px Inter';
+                ctx.fillStyle = '#9ca3af';
+                ctx.fillText("No historical data to display.", canvas.width / 2, canvas.height / 2);
+                return;
+            }
+            
+            const barWidth = 40;
+            const barSpacing = 20;
+            const chartHeight = canvas.height - 50;
+            
+            ctx.fillStyle = '#4B5563';
+            ctx.font = '12px Inter';
+            ctx.textAlign = 'center';
+            
+            // Draw bars
+            data.forEach((value, index) => {
+                const barHeight = (value / maxVal) * chartHeight;
+                const x = (barWidth + barSpacing) * index + barSpacing;
+                const y = canvas.height - barHeight - 30;
+                
+                ctx.fillStyle = '#6366f1';
+                ctx.fillRect(x, y, barWidth, barHeight);
+                
+                // Draw labels
+                const month = months[index].split('-')[1];
+                ctx.fillStyle = '#4B5563';
+                ctx.fillText(`${month}`, x + barWidth / 2, canvas.height - 15);
+                ctx.fillText(`$${value.toFixed(0)}`, x + barWidth / 2, y - 5);
+            });
+        }
+
+
+        /**
+         * Draws a simple pie chart on the canvas to show spending by category.
+         * @param {Object} data - An object with category names as keys and total expenses as values.
+         */
+        function drawPieChart(data) {
+            const canvas = document.getElementById('spending-chart');
+            const legendContainer = document.getElementById('spending-chart-legend');
+            if (!canvas || !legendContainer) return;
+
+            const ctx = canvas.getContext('2d');
+            const total = Object.values(data).reduce((sum, val) => sum + val, 0);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            legendContainer.innerHTML = '';
+
+            if (total === 0) {
+                ctx.textAlign = 'center';
+                ctx.font = '16px Inter';
+                ctx.fillStyle = '#9ca3af';
+                ctx.fillText("No expense data to display.", canvas.width / 2, canvas.height / 2);
+                return;
+            }
+
+            const centerX = canvas.width / 2;
+            const centerY = canvas.height / 2;
+            const radius = Math.min(centerX, centerY) - 10;
+            let startAngle = 0;
+            let categories = Object.keys(data).sort((a,b) => data[b] - data[a]);
+
+            categories.forEach((category, index) => {
+                const sliceAngle = (data[category] / total) * 2 * Math.PI;
+                const endAngle = startAngle + sliceAngle;
+                const color = categoryColors[category] || '#6b7280';
+
+                // Draw segment
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.moveTo(centerX, centerY);
+                ctx.arc(centerX, centerY, radius, startAngle, endAngle);
+                ctx.closePath();
+                ctx.fill();
+
+                startAngle = endAngle;
+
+                // Add legend item
+                const legendItem = document.createElement('div');
+                legendItem.className = 'flex items-center text-sm font-medium text-gray-600 capitalize';
+                legendItem.innerHTML = `
+                    <span class="w-3 h-3 rounded-full mr-2" style="background-color: ${color}"></span>
+                    <span>${category}</span>
+                `;
+                legendContainer.appendChild(legendItem);
+            });
+            
+            // Draw a white circle in the center to make it a donut chart
+            ctx.fillStyle = '#f9fafb';
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, radius * 0.5, 0, 2 * Math.PI);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        /**
+         * Renders the PayPal buttons for different tiers.
+         */
+        function renderPayPalButtons() {
+            // Standard Tier Button
+            paypal.Buttons({
+                createOrder: function(data, actions) {
+                    return actions.order.create({
+                        purchase_units: [{
+                            amount: { value: '9.99', currency_code: 'USD' },
+                            description: 'Finance Boost Standard Plan'
+                        }]
+                    });
+                },
+                onApprove: function(data, actions) {
+                    return actions.order.capture().then(function(details) {
+                        document.getElementById('paypal-message').textContent = `Payment completed! You are now a Standard Member.`;
+                        document.getElementById('paypal-message').classList.add('text-green-600');
+                        setUserTier('standard');
+                    });
+                }
+            }).render('#paypal-standard-button-container');
+            
+            // Premium Tier Button
+            paypal.Buttons({
+                createOrder: function(data, actions) {
+                    return actions.order.create({
+                        purchase_units: [{
+                            amount: { value: '29.99', currency_code: 'USD' },
+                            description: 'Finance Boost Premium Plan'
+                        }]
+                    });
+                },
+                onApprove: function(data, actions) {
+                    return actions.order.capture().then(function(details) {
+                        document.getElementById('paypal-message').textContent = `Payment completed! You are now a Premium Member.`;
+                        document.getElementById('paypal-message').classList.add('text-green-600');
+                        setUserTier('premium');
+                    });
+                }
+            }).render('#paypal-premium-button-container');
+        }
+
+
+        // Event listener for form submission
+        document.addEventListener('DOMContentLoaded', () => {
+            const transactionForm = document.getElementById('transaction-form');
+            if (transactionForm) {
+                transactionForm.addEventListener('submit', function(event) {
+                    event.preventDefault();
+
+                    const descriptionInput = document.getElementById('description');
+                    const amountInput = document.getElementById('amount');
+                    const typeInput = document.getElementById('type');
+                    const categoryInput = document.getElementById('category');
+
+                    const description = descriptionInput.value.trim();
+                    const amount = parseFloat(amountInput.value);
+                    const type = typeInput.value;
+                    const category = categoryInput.value;
+
+                    if (description === '' || isNaN(amount) || amount <= 0) {
+                        document.getElementById('status-message').textContent = 'Please enter a valid description and amount.';
+                        return;
+                    }
+
+                    addTransaction(description, amount, type, category);
+
+                    descriptionInput.value = '';
+                    amountInput.value = '';
+                    document.getElementById('status-message').textContent = 'Transaction saved!';
+                });
+            }
+            
+            const budgetForm = document.getElementById('budget-form');
+            if (budgetForm) {
+                budgetForm.addEventListener('submit', function(event) {
+                    event.preventDefault();
+
+                    const categoryInput = document.getElementById('budget-category');
+                    const amountInput = document.getElementById('budget-amount');
+
+                    const category = categoryInput.value;
+                    const amount = parseFloat(amountInput.value);
+
+                    setBudget(category, amount);
+                    amountInput.value = '';
+                });
+            }
+            
+            document.getElementById('filter-type').addEventListener('change', updateUI);
+            document.getElementById('filter-category').addEventListener('change', updateUI);
+            
+            initializeFirebase();
+            renderPayPalButtons();
+        });
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background: linear-gradient(to bottom right, #e2e8f0, #f8fafc);
+            color: #1e293b;
+            padding: 2rem 1rem;
+        }
+        .container {
+            max-width: 600px;
+            margin: 0 auto;
+            background-color: #f9fafb;
+            border-radius: 2rem;
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+            padding: 2rem;
+        }
+        canvas {
+            width: 100%;
+            height: 200px;
+            display: block;
+        }
+        .button-primary {
+            background-image: linear-gradient(to right, #4f46e5, #7c3aed);
+            transition: all 0.2s ease-in-out;
+        }
+        .button-primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 15px rgba(99, 102, 241, 0.4);
+        }
+        .text-gradient {
+            background: linear-gradient(to right, #4f46e5, #a855f7);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8">
+    <div class="container">
+        <div class="flex items-center justify-between mb-2">
+            <h1 class="text-4xl font-extrabold text-gradient">Finance Boost</h1>
+            <span class="text-xs text-gray-400" id="user-id-display"></span>
+        </div>
+        <p id="status-message" class="text-center text-sm text-gray-500 mb-4 h-5">Loading...</p>
+
+        <!-- Current Balance & Totals Section -->
+        <div class="text-center mb-8 bg-white p-6 rounded-2xl shadow-inner border border-gray-200">
+            <h2 class="text-xl text-gray-500 font-medium">Your Balance</h2>
+            <div id="balance" class="text-gray-900 font-bold text-5xl mt-1">$0.00</div>
+            <div class="flex justify-around items-center mt-4">
+                <div class="flex flex-col items-center">
+                    <h3 class="text-sm font-semibold text-gray-400">Income</h3>
+                    <div id="total-income" class="text-green-600 font-medium text-lg">+$0.00</div>
+                </div>
+                <div class="flex flex-col items-center">
+                    <h3 class="text-sm font-semibold text-gray-400">Expenses</h3>
+                    <div id="total-expenses" class="text-red-600 font-medium text-lg">-$0.00</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Data Visualization Chart -->
+        <div class="mb-8 p-4 bg-gray-50 rounded-2xl shadow-lg border border-gray-100">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">Financial Overview</h2>
+            <div class="flex flex-col md:flex-row md:items-center">
+                <div class="flex-1 min-w-0">
+                    <canvas id="spending-chart"></canvas>
+                </div>
+                <div class="flex-1 mt-4 md:mt-0 md:ml-6">
+                    <div id="spending-chart-legend" class="flex flex-wrap gap-x-4 gap-y-2"></div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Monetization Section -->
+        <div class="mb-8 p-6 bg-white rounded-3xl shadow-lg border border-gray-100" id="monetization-section">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">Go Pro</h2>
+            <p id="version-status" class="text-sm text-gray-500 font-medium mb-4 text-center">Free Plan</p>
+            <div class="grid md:grid-cols-2 gap-4">
+                <div class="bg-gray-50 p-6 rounded-2xl shadow-sm border border-gray-200 text-center">
+                    <h3 class="text-xl font-bold text-gray-800 mb-2">Standard Plan</h3>
+                    <p class="text-gray-600 mb-4">Unlock **Budgets** for a one-time payment of $9.99</p>
+                    <div id="paypal-standard-button-container" class="rounded-lg shadow-sm hover:shadow-md transition-shadow"></div>
+                </div>
+                <div class="bg-gray-50 p-6 rounded-2xl shadow-sm border border-gray-200 text-center">
+                    <h3 class="text-xl font-bold text-gray-800 mb-2">Premium Plan</h3>
+                    <p class="text-gray-600 mb-4">Unlock **Budgets**, **Monthly Summaries**, and **Historical Trends** for a one-time payment of $29.99</p>
+                    <div id="paypal-premium-button-container" class="rounded-lg shadow-sm hover:shadow-md transition-shadow"></div>
+                </div>
+            </div>
+            <p id="paypal-message" class="text-center text-sm mt-4 h-5"></p>
+        </div>
+        
+        <!-- Standard Features Container -->
+        <div id="standard-features-container" class="hidden">
+            <p id="version-status" class="text-sm text-indigo-600 font-medium my-4 text-center">Standard Member</p>
+            <!-- Budgeting Section -->
+            <div class="mb-8 p-6 bg-white rounded-3xl shadow-lg border border-gray-100">
+                <h2 class="text-2xl font-bold text-gray-800 mb-4">Budgets</h2>
+                <form id="budget-form" class="space-y-4 mb-4 p-4 bg-gray-50 rounded-xl shadow-inner border border-gray-200">
+                    <div class="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4">
+                        <div class="flex-1">
+                            <label for="budget-category" class="block text-gray-600 font-medium mb-1">Category</label>
+                            <select id="budget-category" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                                <option value="food">Food</option>
+                                <option value="transportation">Transportation</option>
+                                <option value="entertainment">Entertainment</option>
+                                <option value="utilities">Utilities</option>
+                                <option value="other">Other</option>
+                            </select>
+                        </div>
+                        <div class="flex-1">
+                            <label for="budget-amount" class="block text-gray-600 font-medium mb-1">Budget Amount</label>
+                            <input type="number" id="budget-amount" placeholder="e.g., 200.00" step="0.01" required class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                        </div>
+                    </div>
+                    <button type="submit" class="w-full px-6 py-3 text-white font-semibold rounded-lg shadow-md button-primary">
+                        Set Budget
+                    </button>
+                </form>
+                <p id="budget-message" class="text-center text-sm text-gray-500 h-5 mb-4"></p>
+                <ul id="budget-list" class="space-y-3">
+                    <!-- Budgets will be rendered here -->
+                </ul>
+            </div>
+        </div>
+
+        <!-- Premium Features Container -->
+        <div id="premium-features-container" class="hidden">
+            <p id="version-status-premium" class="text-sm text-indigo-600 font-medium my-4 text-center">Premium Member</p>
+            <!-- Monthly Summary Section -->
+            <div class="mb-8 p-6 bg-white rounded-3xl shadow-lg border border-gray-100">
+                <h2 class="text-2xl font-bold text-gray-800 mb-4">Monthly Summary</h2>
+                <ul id="summary-list" class="space-y-3">
+                    <!-- Monthly summaries will be rendered here -->
+                </ul>
+            </div>
+            <!-- Historical Trends Section -->
+            <div class="mb-8 p-6 bg-white rounded-3xl shadow-lg border border-gray-100">
+                <h2 class="text-2xl font-bold text-gray-800 mb-4">Historical Trends</h2>
+                <div class="bg-gray-50 p-4 rounded-2xl shadow-inner border border-gray-200">
+                    <canvas id="historical-trends-chart"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <!-- Add Transaction Form -->
+        <div class="mb-8 p-6 bg-white rounded-3xl shadow-lg border border-gray-100">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">Add New Transaction</h2>
+            <form id="transaction-form" class="space-y-4">
+                <div>
+                    <label for="description" class="block text-gray-600 font-medium mb-1">Description</label>
+                    <input type="text" id="description" placeholder="e.g., Coffee" required class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                </div>
+                <div>
+                    <label for="amount" class="block text-gray-600 font-medium mb-1">Amount</label>
+                    <input type="number" id="amount" placeholder="e.g., 5.50" step="0.01" required class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                </div>
+                <div class="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4">
+                    <div class="flex-1">
+                        <label for="type" class="block text-gray-600 font-medium mb-1">Type</label>
+                        <select id="type" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                            <option value="expense">Expense</option>
+                            <option value="income">Income</option>
+                        </select>
+                    </div>
+                    <div class="flex-1">
+                        <label for="category" class="block text-gray-600 font-medium mb-1">Category</label>
+                        <select id="category" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                            <option value="uncategorized">Uncategorized</option>
+                            <option value="food">Food</option>
+                            <option value="transportation">Transportation</option>
+                            <option value="salary">Salary</option>
+                            <option value="entertainment">Entertainment</option>
+                            <option value="utilities">Utilities</option>
+                        </select>
+                    </div>
+                </div>
+                <button type="submit" class="w-full px-6 py-3 text-white font-semibold rounded-lg shadow-md button-primary">
+                    Add Transaction
+                </button>
+            </form>
+        </div>
+        
+        <!-- Filter and Transaction History -->
+        <div class="p-6 bg-white rounded-3xl shadow-lg border border-gray-100">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">Transaction History</h2>
+            <div class="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4 mb-4">
+                <div class="flex-1">
+                    <label for="filter-type" class="block text-gray-600 font-medium mb-1">Filter by Type</label>
+                    <select id="filter-type" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                        <option value="all">All</option>
+                        <option value="income">Income</option>
+                        <option value="expense">Expense</option>
+                    </select>
+                </div>
+                <div class="flex-1">
+                    <label for="filter-category" class="block text-gray-600 font-medium mb-1">Filter by Category</label>
+                    <select id="filter-category" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all bg-white">
+                        <option value="all">All Categories</option>
+                        <option value="uncategorized">Uncategorized</option>
+                        <option value="food">Food</option>
+                        <option value="transportation">Transportation</option>
+                        <option value="salary">Salary</option>
+                        <option value="entertainment">Entertainment</option>
+                        <option value="utilities">Utilities</option>
+                    </select>
+                </div>
+            </div>
+            <ul id="transaction-list" class="space-y-3">
+                <!-- Transactions will be rendered here by JavaScript -->
+            </ul>
+        </div>
+    </div>
+</body>
+</html>
